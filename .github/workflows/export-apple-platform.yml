@@ -1,0 +1,983 @@
+# =============================================================================
+# GitHub Actions Workflow: Export Apple iOS Simulator Runtime to S3
+# Version: 1.2.0
+# =============================================================================
+# This workflow downloads iOS simulator runtimes using xcodebuild and uploads
+# them to an S3 bucket for caching/distribution in CI/CD pipelines.
+#
+# Required Secrets:
+#   - AWS_ACCESS_KEY_ID
+#   - AWS_SECRET_ACCESS_KEY
+#   - AWS_REGION
+#   - S3_BUCKET (e.g., "my-company-artifacts")
+#   - S3_PREFIX (e.g., "apple-platforms/") - trailing slash optional
+#
+# Optional Secrets:
+#   - AWS_SESSION_TOKEN (for temporary credentials)
+#
+# Usage:
+#   Trigger manually via workflow_dispatch with optional inputs for
+#   runtime_version, runtime_build, and allow_fallback.
+# =============================================================================
+
+name: Export Apple iOS Simulator Runtime
+
+on:
+  workflow_dispatch:
+    inputs:
+      runtime_version:
+        description: 'iOS runtime version to download (e.g., "18.6", "18.5")'
+        required: false
+        default: '18.6'
+        type: string
+      runtime_build:
+        description: 'iOS runtime build identifier (e.g., "22G86")'
+        required: false
+        default: '22G86'
+        type: string
+      allow_fallback:
+        description: 'If requested version unavailable, download latest compatible runtime'
+        required: false
+        default: true
+        type: boolean
+      export_preinstalled:
+        description: 'Export pre-installed runtime from runner (exact build match) instead of downloading'
+        required: false
+        default: true
+        type: boolean
+
+jobs:
+  export-simulator:
+    name: Export iOS Simulator Runtime
+    runs-on: macos-15
+    timeout-minutes: 60
+
+    env:
+      REQUESTED_RUNTIME_VERSION: ${{ inputs.runtime_version || '18.6' }}
+      REQUESTED_RUNTIME_BUILD: ${{ inputs.runtime_build || '22G86' }}
+      ALLOW_FALLBACK: ${{ inputs.allow_fallback }}
+      EXPORT_PREINSTALLED: ${{ inputs.export_preinstalled }}
+
+    steps:
+      # =========================================================================
+      # Step 1: Checkout (optional, but useful for potential future scripts)
+      # =========================================================================
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        continue-on-error: true
+
+      # =========================================================================
+      # Step 1b: Set up directory paths
+      # =========================================================================
+      - name: Set up directory paths
+        run: |
+          echo "WORK_DIR=$RUNNER_TEMP/apple-export" >> "$GITHUB_ENV"
+          echo "EXPORT_DIR=$RUNNER_TEMP/apple-export/runtimes" >> "$GITHUB_ENV"
+          echo "LOGS_DIR=$RUNNER_TEMP/apple-export/logs" >> "$GITHUB_ENV"
+
+      # =========================================================================
+      # Step 2: Select Xcode Version
+      # Selects Xcode based on requested runtime version:
+      #   - iOS 26.x → Xcode 26.x
+      #   - iOS 18.x → Xcode 16.x
+      # =========================================================================
+      - name: Select Xcode version
+        id: xcode
+        run: |
+          set -euo pipefail
+
+          echo "=== Available Xcode Versions ==="
+          ls -la /Applications/ | grep -i Xcode | grep -v .app/ || true
+          echo ""
+
+          SELECTED_XCODE=""
+          XCODE_VERSION=""
+          XCODE_BUILD=""
+
+          # Determine required Xcode major version based on requested runtime
+          RUNTIME_MAJOR="${REQUESTED_RUNTIME_VERSION%%.*}"
+          echo "Requested runtime: iOS $REQUESTED_RUNTIME_VERSION (major: $RUNTIME_MAJOR)"
+
+          # Select Xcode based on runtime version
+          if [[ "$RUNTIME_MAJOR" == "26" ]]; then
+            echo "iOS 26.x requested - looking for Xcode 26.x..."
+            # Try exact match first (26.1 -> Xcode_26.1.app or Xcode_26.1.1.app)
+            if [[ -d "/Applications/Xcode_${REQUESTED_RUNTIME_VERSION}.app" ]]; then
+              SELECTED_XCODE="/Applications/Xcode_${REQUESTED_RUNTIME_VERSION}.app"
+            elif XCODE26=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | grep -v '.app/' | sort -V | tail -1) && [[ -n "$XCODE26" ]]; then
+              SELECTED_XCODE="$XCODE26"
+            fi
+          elif [[ "$RUNTIME_MAJOR" == "18" || "$RUNTIME_MAJOR" == "17" ]]; then
+            echo "iOS $RUNTIME_MAJOR.x requested - looking for Xcode 16.x..."
+            if [[ -d "/Applications/Xcode_16.4.app" ]]; then
+              SELECTED_XCODE="/Applications/Xcode_16.4.app"
+            elif XCODE16=$(ls -d /Applications/Xcode_16*.app 2>/dev/null | grep -v '.app/' | sort -V | tail -1) && [[ -n "$XCODE16" ]]; then
+              SELECTED_XCODE="$XCODE16"
+            fi
+          fi
+
+          # Fallback to default Xcode if no match
+          if [[ -z "$SELECTED_XCODE" ]] || [[ ! -d "$SELECTED_XCODE" ]]; then
+            echo "No specific Xcode found, using default..."
+            SELECTED_XCODE=$(xcode-select -p | sed 's|/Contents/Developer||')
+          fi
+
+          echo ""
+          echo "Selecting Xcode: $SELECTED_XCODE"
+          sudo xcode-select -s "${SELECTED_XCODE}/Contents/Developer"
+
+          XCODE_VERSION=$(xcodebuild -version 2>/dev/null | head -1 | awk '{print $2}')
+          XCODE_BUILD=$(xcodebuild -version 2>/dev/null | tail -1 | awk '{print $3}')
+
+          echo "Selected Xcode Version: $XCODE_VERSION (Build: $XCODE_BUILD)"
+
+          echo "xcode_path=$SELECTED_XCODE" >> "$GITHUB_OUTPUT"
+          echo "xcode_version=$XCODE_VERSION" >> "$GITHUB_OUTPUT"
+          echo "xcode_build=$XCODE_BUILD" >> "$GITHUB_OUTPUT"
+          echo "XCODE_VERSION=$XCODE_VERSION" >> "$GITHUB_ENV"
+          echo "XCODE_BUILD=$XCODE_BUILD" >> "$GITHUB_ENV"
+
+      # =========================================================================
+      # Step 3: Print Diagnostics
+      # =========================================================================
+      - name: Print diagnostics
+        id: diagnostics
+        run: |
+          set -euo pipefail
+
+          mkdir -p "$LOGS_DIR"
+          DIAG_LOG="$LOGS_DIR/diagnostics.log"
+
+          {
+            echo "=========================================="
+            echo "SYSTEM DIAGNOSTICS"
+            echo "Timestamp: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "=========================================="
+            echo ""
+            echo "=== macOS Version ==="
+            sw_vers
+            echo ""
+            echo "=== Xcode Version ==="
+            xcodebuild -version
+            echo ""
+            echo "=== Xcode Path ==="
+            xcode-select -p
+            echo ""
+            echo "=== Available SDKs ==="
+            xcodebuild -showsdks
+            echo ""
+            echo "=== Installed Simulator Runtimes ==="
+            xcrun simctl runtime list || echo "No runtimes or command not available"
+            echo ""
+            echo "=== Disk Space ==="
+            df -h /
+            echo ""
+          } | tee "$DIAG_LOG"
+
+          echo "diagnostics_log=$DIAG_LOG" >> "$GITHUB_OUTPUT"
+
+      # =========================================================================
+      # Step 4: Setup Work Directory
+      # =========================================================================
+      - name: Setup work directory
+        run: |
+          set -euo pipefail
+          mkdir -p "$WORK_DIR" "$EXPORT_DIR" "$LOGS_DIR"
+          echo "Work directory: $WORK_DIR"
+          echo "Export directory: $EXPORT_DIR"
+          echo "Logs directory: $LOGS_DIR"
+
+      # =========================================================================
+      # Step 5: Make helper scripts executable
+      # =========================================================================
+      - name: Setup helper scripts
+        run: |
+          chmod +x scripts/find_runtime.py || true
+          echo "Helper scripts ready"
+
+      # =========================================================================
+      # Step 6: Download/Export Simulator Runtime
+      # Two modes:
+      #   1. export_preinstalled=true: Package pre-installed runtime (exact build match)
+      #   2. export_preinstalled=false: Download via xcodebuild (build number best-effort)
+      # =========================================================================
+      - name: Download iOS simulator runtime
+        id: download
+        run: |
+          set -euo pipefail
+
+          DOWNLOAD_LOG="$LOGS_DIR/xcodebuild-download.log"
+          DOWNLOAD_STATUS="failed"
+          ACTUAL_RUNTIME_VERSION=""
+          ACTUAL_RUNTIME_BUILD=""
+          FALLBACK_USED="false"
+          EXPORT_MODE="download"
+
+          {
+            echo "Export started: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "Xcode Version: $XCODE_VERSION ($XCODE_BUILD)"
+            echo "Requested Runtime: $REQUESTED_RUNTIME_VERSION ($REQUESTED_RUNTIME_BUILD)"
+            echo "Export Preinstalled: $EXPORT_PREINSTALLED"
+            echo ""
+          } > "$DOWNLOAD_LOG"
+
+          echo "=========================================="
+          echo "iOS Simulator Runtime Export"
+          echo "Requested: iOS $REQUESTED_RUNTIME_VERSION ($REQUESTED_RUNTIME_BUILD)"
+          echo "Export Preinstalled: $EXPORT_PREINSTALLED"
+          echo "Allow Fallback: $ALLOW_FALLBACK"
+          echo "=========================================="
+
+          # Function to export pre-installed runtime by build number
+          export_preinstalled_runtime() {
+            local target_build="$1"
+            echo ""
+            echo "=== Searching for pre-installed runtime with build: $target_build ==="
+
+            # List all installed runtimes
+            echo "Installed runtimes:"
+            xcrun simctl runtime list
+
+            local runtime_found=false
+            local runtime_path=""
+            local runtime_name=""
+
+            # Method 1: Use simctl list to get runtime info (most reliable)
+            echo ""
+            echo "=== Method 1: Querying simctl for runtime paths ==="
+
+            # Get JSON output of all runtimes
+            local runtime_json
+            runtime_json=$(xcrun simctl list runtimes --json 2>/dev/null || echo "{}")
+            echo "Runtime JSON query completed"
+
+            # Parse JSON to find matching build version using helper script
+            # Note: 2>/dev/null on echo suppresses "broken pipe" if grep exits early
+            if echo "$runtime_json" 2>/dev/null | grep -q "\"buildversion\" : \"$target_build\""; then
+              echo "Found build $target_build in runtime list"
+
+              local bundle_path
+              bundle_path=$(echo "$runtime_json" | python3 "$GITHUB_WORKSPACE/scripts/find_runtime.py" "$target_build" 2>&1)
+              local py_exit=$?
+              echo "Python script exit code: $py_exit"
+              echo "Python script output: $bundle_path"
+
+              if [[ $py_exit -eq 0 ]] && [[ -n "$bundle_path" ]]; then
+                echo "Found runtime path: $bundle_path"
+                if [[ -d "$bundle_path" ]]; then
+                  runtime_found=true
+                  runtime_path="$bundle_path"
+                  runtime_name=$(basename "$runtime_path" .simruntime)
+                  echo "*** MATCH FOUND via simctl JSON ***"
+                else
+                  echo "WARNING: Path exists in JSON but directory not found: $bundle_path"
+                fi
+              else
+                echo "Python script did not return a valid path"
+              fi
+            else
+              echo "Build $target_build not found in simctl JSON output"
+            fi
+
+            # Method 2: Search Volumes directory using find (deeper search)
+            if [[ "$runtime_found" == "false" ]] && [[ -d "/Library/Developer/CoreSimulator/Volumes" ]]; then
+              echo ""
+              echo "=== Method 2: Searching /Library/Developer/CoreSimulator/Volumes/ ==="
+              echo "Directory contents:"
+              ls -la /Library/Developer/CoreSimulator/Volumes/ 2>/dev/null || echo "  (empty or inaccessible)"
+
+              # Use find to search for .simruntime bundles
+              while IFS= read -r simrt; do
+                if [[ -d "$simrt" ]]; then
+                  local plist="$simrt/Contents/Info.plist"
+                  if [[ -f "$plist" ]]; then
+                    local build
+                    build=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$plist" 2>/dev/null || echo "")
+                    echo "  Found: $simrt (CFBundleVersion: $build)"
+
+                    # Check if CFBundleVersion matches OR if path contains the build number
+                    # Path like /Library/Developer/CoreSimulator/Volumes/iOS_23B86/... contains build in folder name
+                    if [[ "$build" == "$target_build" ]] || [[ "$simrt" == *"_${target_build}"* ]] || [[ "$simrt" == *"/${target_build}/"* ]]; then
+                      runtime_found=true
+                      runtime_path="$simrt"
+                      runtime_name=$(basename "$simrt" .simruntime)
+                      echo "  *** MATCH FOUND (build $target_build in path or plist) ***"
+                      break
+                    fi
+                  fi
+                fi
+              done < <(find /Library/Developer/CoreSimulator/Volumes -name "*.simruntime" -type d 2>/dev/null)
+            fi
+
+            # Method 3: Check Profiles/Runtimes directory (bundle-based runtimes)
+            if [[ "$runtime_found" == "false" ]] && [[ -d "/Library/Developer/CoreSimulator/Profiles/Runtimes" ]]; then
+              echo ""
+              echo "=== Method 3: Searching /Library/Developer/CoreSimulator/Profiles/Runtimes/ ==="
+              for simrt in /Library/Developer/CoreSimulator/Profiles/Runtimes/*.simruntime; do
+                if [[ -d "$simrt" ]]; then
+                  local plist="$simrt/Contents/Info.plist"
+                  if [[ -f "$plist" ]]; then
+                    local build
+                    build=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$plist" 2>/dev/null || echo "")
+                    echo "  Found: $simrt (CFBundleVersion: $build)"
+                    if [[ "$build" == "$target_build" ]] || [[ "$simrt" == *"_${target_build}"* ]]; then
+                      runtime_found=true
+                      runtime_path="$simrt"
+                      runtime_name=$(basename "$simrt" .simruntime)
+                      echo "  *** MATCH FOUND ***"
+                      break
+                    fi
+                  fi
+                fi
+              done
+            fi
+
+            # Method 4: Check for mounted runtime volumes directly
+            # Method 4: Check for volume folders with build number in name (e.g., iOS_23B86)
+            if [[ "$runtime_found" == "false" ]]; then
+              echo ""
+              echo "=== Method 4: Searching for volume with build in folder name ==="
+              # Look for folders like /Library/Developer/CoreSimulator/Volumes/iOS_23B86
+              for vol in /Library/Developer/CoreSimulator/Volumes/*"${target_build}"*; do
+                if [[ -d "$vol" ]]; then
+                  echo "Found volume matching build: $vol"
+                  # Find .simruntime inside this volume
+                  local simrt_found
+                  simrt_found=$(find "$vol" -name "*.simruntime" -type d 2>/dev/null | head -1)
+                  if [[ -n "$simrt_found" ]] && [[ -d "$simrt_found" ]]; then
+                    runtime_found=true
+                    runtime_path="$simrt_found"
+                    runtime_name=$(basename "$simrt_found" .simruntime)
+                    echo "  *** MATCH FOUND: $runtime_path ***"
+                    break
+                  fi
+                fi
+              done
+            fi
+
+            if [[ "$runtime_found" == "false" ]]; then
+              echo ""
+              echo "ERROR: Runtime with build $target_build not found on this runner"
+              echo ""
+              echo "Debug: Listing all CoreSimulator directories..."
+              echo "--- /Library/Developer/CoreSimulator/ ---"
+              ls -la /Library/Developer/CoreSimulator/ 2>/dev/null || echo "(not accessible)"
+              echo "--- /Library/Developer/CoreSimulator/Volumes/ ---"
+              find /Library/Developer/CoreSimulator/Volumes -maxdepth 3 -type d 2>/dev/null || echo "(not accessible)"
+              echo "--- /Library/Developer/CoreSimulator/Profiles/ ---"
+              ls -laR /Library/Developer/CoreSimulator/Profiles/ 2>/dev/null | head -50 || echo "(not accessible)"
+              return 1
+            fi
+
+            echo ""
+            echo "=== Packaging runtime: $runtime_name ==="
+            echo "Source: $runtime_path"
+
+            # Validate source path - must be a .simruntime bundle, not root filesystem
+            if [[ "$runtime_path" == "/" ]] || [[ "$runtime_path" == "/Library" ]] || [[ "$runtime_path" == "/Library/Developer" ]]; then
+              echo "ERROR: Invalid runtime path - refusing to compress: $runtime_path"
+              return 1
+            fi
+
+            if [[ ! "$runtime_path" =~ \.simruntime$ ]] && [[ ! -d "$runtime_path/Contents" ]]; then
+              echo "WARNING: Path doesn't look like a .simruntime bundle: $runtime_path"
+              echo "Checking for Contents directory..."
+              ls -la "$runtime_path" | head -10
+            fi
+
+            # Show source size before compression
+            echo "Calculating source size..."
+            local src_size
+            src_size=$(du -sh "$runtime_path" 2>/dev/null | cut -f1)
+            echo "Source bundle size: $src_size"
+
+            # Diagnose runtime mount type and find best archive strategy
+            echo ""
+            echo "=== Diagnosing runtime type ==="
+
+            # Check SIP status
+            echo "SIP status:"
+            csrutil status 2>&1 || echo "  (could not check)"
+
+            # Check if this is a disk-image/cryptex backed runtime
+            echo ""
+            echo "=== Checking if runtime is disk-image backed ==="
+
+            # Get the volume path (parent of the .simruntime)
+            local volume_path
+            volume_path=$(echo "$runtime_path" | grep -oE '/Library/Developer/CoreSimulator/Volumes/[^/]+' || echo "")
+
+            local backing_image=""
+            local is_disk_image_backed=false
+
+            if [[ -n "$volume_path" ]]; then
+              echo "Volume path: $volume_path"
+
+              # Check mount info
+              echo ""
+              echo "Mount info:"
+              mount | grep -E "$(basename "$volume_path")" || echo "  (not found in mount)"
+
+              # Check hdiutil for backing image
+              echo ""
+              echo "Checking hdiutil info for backing disk image..."
+
+              # Get the device node for this volume
+              local device_node
+              device_node=$(diskutil info "$volume_path" 2>/dev/null | grep "Device Node:" | awk '{print $3}')
+              echo "Device node: $device_node"
+
+              # Get parent device (e.g., disk39s1 -> disk39)
+              local parent_device
+              parent_device=$(echo "$device_node" | sed 's/s[0-9]*$//')
+              echo "Parent device: $parent_device"
+
+              # Use hdiutil info to find the image path for this device
+              # Parse the output more carefully - each image section starts with ===
+              local hdiutil_output
+              hdiutil_output=$(hdiutil info 2>/dev/null || echo "")
+
+              if [[ -n "$hdiutil_output" ]]; then
+                # Find the section containing our device and extract image-path
+                # hdiutil info format: image-path at start of section, device mappings at end
+                echo ""
+                echo "Looking for image backing $parent_device..."
+
+                # Method 1: Find section with our device and get image-path
+                backing_image=$(echo "$hdiutil_output" | awk -v dev="$parent_device" '
+                  /^====/ { in_section=1; img="" }
+                  /^image-path/ && in_section { img=$3 }
+                  $1 == dev || $1 == dev"s1" { if(img != "") print img; exit }
+                ')
+
+                # Method 2: If method 1 failed, try grep approach with full output
+                if [[ -z "$backing_image" ]]; then
+                  echo "Method 1 failed, trying alternate approach..."
+                  # Save full hdiutil output to file for parsing
+                  echo "$hdiutil_output" > "$LOGS_DIR/hdiutil_info.txt"
+
+                  # Find line number where our device appears
+                  local device_line
+                  device_line=$(grep -n "$parent_device" "$LOGS_DIR/hdiutil_info.txt" | head -1 | cut -d: -f1)
+
+                  if [[ -n "$device_line" ]]; then
+                    echo "Found device at line $device_line"
+                    # Search backwards for image-path
+                    backing_image=$(head -n "$device_line" "$LOGS_DIR/hdiutil_info.txt" | grep "image-path" | tail -1 | awk '{print $3}')
+                  fi
+                fi
+
+                if [[ -n "$backing_image" ]]; then
+                  echo "Candidate backing image: $backing_image"
+                  if [[ -f "$backing_image" ]]; then
+                    echo ""
+                    echo "*** FOUND BACKING IMAGE: $backing_image ***"
+                    is_disk_image_backed=true
+                    ls -lh "$backing_image"
+                  else
+                    echo "WARNING: Image path found but file doesn't exist: $backing_image"
+                  fi
+                else
+                  echo "Could not find backing image path in hdiutil output"
+                  echo "Full hdiutil output saved to $LOGS_DIR/hdiutil_info.txt"
+                fi
+              fi
+
+              # Also check diskutil
+              echo ""
+              echo "Diskutil info:"
+              diskutil info "$volume_path" 2>/dev/null | head -20 || echo "  (not a disk)"
+            fi
+
+            # Check for cryptex runtimes
+            echo ""
+            echo "Checking for Cryptex directory:"
+            ls -la /Library/Developer/CoreSimulator/Cryptex*/ 2>/dev/null || echo "  (none found)"
+
+            # Strategy: If disk-image backed, copy the backing image
+            # Otherwise, try to archive the tree with rsync + tar
+            echo ""
+            echo "=== Archive Strategy ==="
+
+            local archive_name="iphonesimulator_${REQUESTED_RUNTIME_VERSION}_${target_build}"
+            local archive_path=""
+
+            if [[ "$is_disk_image_backed" == "true" ]] && [[ -f "$backing_image" ]]; then
+              echo "Strategy: Copy backing disk image (most reliable for cryptex/disk-image runtimes)"
+              echo "Source image: $backing_image"
+
+              # Determine extension from backing image
+              local img_ext="${backing_image##*.}"
+              archive_path="$EXPORT_DIR/${archive_name}.${img_ext}"
+
+              echo "Copying to: $archive_path"
+              echo "Started at: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+              if cp "$backing_image" "$archive_path" 2>&1; then
+                echo "✓ Copy completed at: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+                ls -lh "$archive_path"
+              else
+                echo "✗ Failed to copy backing image"
+                # Fall through to try rsync method
+                is_disk_image_backed=false
+              fi
+            fi
+
+            # Fallback: rsync to temp location, then tar
+            if [[ "$is_disk_image_backed" != "true" ]] || [[ ! -f "$archive_path" ]]; then
+              echo "Strategy: rsync (tolerant copy) + tar"
+              echo "This handles partial read errors better than direct archiving"
+
+              local rsync_dest="$WORK_DIR/runtime_copy"
+              local rsync_log="$LOGS_DIR/rsync.log"
+
+              echo ""
+              echo "Step 1: rsync to local copy..."
+              echo "Source: $runtime_path"
+              echo "Dest: $rsync_dest"
+              echo "Started at: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+              mkdir -p "$rsync_dest"
+
+              set +e
+              # Note: macOS rsync doesn't support --info=progress2 (GNU rsync feature)
+              # Use -v for verbose output instead
+              sudo rsync -avH --numeric-ids \
+                --ignore-errors \
+                "$runtime_path/" \
+                "$rsync_dest/$(basename "$runtime_path")/" \
+                > "$rsync_log" 2>&1
+              local rsync_exit=$?
+              set -e
+
+              echo "rsync exit code: $rsync_exit"
+              tail -20 "$rsync_log"
+
+              # Check copy size
+              local copy_size
+              copy_size=$(du -sh "$rsync_dest" 2>/dev/null | cut -f1)
+              echo "Copy size: $copy_size"
+
+              if [[ -d "$rsync_dest/$(basename "$runtime_path")" ]]; then
+                echo ""
+                echo "Step 2: Creating tar archive..."
+                archive_path="$EXPORT_DIR/${archive_name}.tar.gz"
+                local tar_log="$LOGS_DIR/tar.log"
+
+                echo "Started at: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+                set +e
+                sudo bsdtar -cpf - -C "$rsync_dest" "$(basename "$runtime_path")" 2>"$tar_log" | gzip -1 > "$archive_path"
+                local tar_exit=$?
+                set -e
+
+                echo "tar exit code: $tar_exit"
+                if [[ -s "$tar_log" ]]; then
+                  echo "tar errors (first 30 lines):"
+                  head -30 "$tar_log"
+                fi
+
+                # Cleanup
+                sudo rm -rf "$rsync_dest"
+              else
+                echo "✗ rsync copy failed - directory not created"
+                return 1
+              fi
+            fi
+
+            # Verify archive
+            if [[ -f "$archive_path" ]]; then
+              local archive_size
+              archive_size=$(ls -lh "$archive_path" | awk '{print $5}')
+              echo ""
+              echo "Archive size: $archive_size"
+
+              local size_bytes
+              size_bytes=$(stat -f%z "$archive_path" 2>/dev/null || stat --printf="%s" "$archive_path" 2>/dev/null)
+              echo "Archive size (bytes): $size_bytes"
+
+              # Check if reasonable size (at least 1GB for a runtime)
+              if [[ $size_bytes -gt 1000000000 ]]; then
+                echo "✓ Archive completed at: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+              else
+                echo "⚠ Archive smaller than expected - may be incomplete"
+              fi
+            else
+              echo "✗ Archive file not created"
+              return 1
+            fi
+
+            if [[ -f "$archive_path" ]]; then
+              echo ""
+              echo "Archive created successfully: $archive_path"
+              ls -lh "$archive_path"
+              echo ""
+              # Check file type
+              local file_ext="${archive_path##*.}"
+              case "$file_ext" in
+                dmg|sparseimage|sparsebundle)
+                  echo "NOTE: This is a disk image - can be imported directly with:"
+                  echo "  xcrun simctl runtime add \"$archive_path\""
+                  ;;
+                *)
+                  echo "NOTE: Use scripts/convert_to_dmg.zsh to convert to DMG on destination machine"
+                  ;;
+              esac
+              return 0
+            else
+              echo "ERROR: Failed to create archive"
+              return 1
+            fi
+          }
+
+          # Retry function with exponential backoff
+          retry_with_backoff() {
+            local max_attempts=3
+            local delay=30
+            local attempt=1
+            local cmd_desc="$1"
+            shift
+
+            while [[ $attempt -le $max_attempts ]]; do
+              echo "Attempt $attempt/$max_attempts: $cmd_desc"
+              if "$@"; then
+                echo "Success on attempt $attempt"
+                return 0
+              fi
+              echo "Attempt $attempt failed."
+              if [[ $attempt -lt $max_attempts ]]; then
+                echo "Retrying in ${delay}s..."
+                sleep $delay
+                delay=$((delay * 2))
+              fi
+              attempt=$((attempt + 1))
+            done
+            echo "All $max_attempts attempts failed for: $cmd_desc"
+            return 1
+          }
+
+          download_with_version() {
+            local version="$1"
+            echo "Attempting to download iOS runtime version: $version"
+            xcodebuild -downloadPlatform iOS \
+              -exportPath "$EXPORT_DIR" \
+              -buildVersion "$version" \
+              2>&1 | tee -a "$DOWNLOAD_LOG"
+            return ${PIPESTATUS[0]}
+          }
+
+          download_latest() {
+            echo "Downloading latest compatible iOS runtime..."
+            xcodebuild -downloadPlatform iOS \
+              -exportPath "$EXPORT_DIR" \
+              2>&1 | tee -a "$DOWNLOAD_LOG"
+            return ${PIPESTATUS[0]}
+          }
+
+          # === Main Export Logic ===
+
+          # Mode 1: Try to export pre-installed runtime (exact build match)
+          if [[ "$EXPORT_PREINSTALLED" == "true" ]]; then
+            EXPORT_MODE="preinstalled"
+            echo ""
+            echo "Mode: Export pre-installed runtime (exact build match)"
+            if export_preinstalled_runtime "$REQUESTED_RUNTIME_BUILD"; then
+              DOWNLOAD_STATUS="success"
+              ACTUAL_RUNTIME_VERSION="$REQUESTED_RUNTIME_VERSION"
+              ACTUAL_RUNTIME_BUILD="$REQUESTED_RUNTIME_BUILD"
+            elif [[ "$ALLOW_FALLBACK" == "true" ]]; then
+              echo ""
+              echo "Pre-installed runtime not found. Falling back to xcodebuild download..."
+              FALLBACK_USED="true"
+              EXPORT_MODE="download-fallback"
+            fi
+          fi
+
+          # Mode 2: Download via xcodebuild (if preinstalled mode disabled or failed with fallback)
+          if [[ "$DOWNLOAD_STATUS" != "success" ]] && [[ "$EXPORT_PREINSTALLED" != "true" || "$FALLBACK_USED" == "true" ]]; then
+            echo ""
+            echo "Mode: Download via xcodebuild"
+            if retry_with_backoff "Download iOS $REQUESTED_RUNTIME_VERSION" download_with_version "$REQUESTED_RUNTIME_VERSION"; then
+              DOWNLOAD_STATUS="success"
+              ACTUAL_RUNTIME_VERSION="$REQUESTED_RUNTIME_VERSION"
+              # Note: actual build may differ from requested when using xcodebuild
+              ACTUAL_RUNTIME_BUILD="downloaded"
+            elif [[ "$ALLOW_FALLBACK" == "true" ]]; then
+              echo ""
+              echo "Specific version download failed. Attempting fallback to latest compatible..."
+              FALLBACK_USED="true"
+              echo "Fallback attempt started: $(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$DOWNLOAD_LOG"
+
+              if retry_with_backoff "Download latest iOS runtime" download_latest; then
+                DOWNLOAD_STATUS="success"
+                ACTUAL_RUNTIME_VERSION="latest"
+                ACTUAL_RUNTIME_BUILD="unknown"
+              fi
+            fi
+          fi
+
+          echo ""
+          echo "=== Export Directory Contents ==="
+          ls -la "$EXPORT_DIR" 2>/dev/null || echo "Export directory empty or does not exist"
+
+          # Try to determine actual runtime version from downloaded files
+          if [[ -d "$EXPORT_DIR" ]]; then
+            for f in "$EXPORT_DIR"/*; do
+              if [[ -f "$f" ]]; then
+                fname=$(basename "$f")
+                echo "Found artifact: $fname"
+                if [[ "$fname" =~ iphonesimulator_([0-9.]+)_([A-Za-z0-9]+) ]]; then
+                  ACTUAL_RUNTIME_VERSION="${BASH_REMATCH[1]}"
+                  ACTUAL_RUNTIME_BUILD="${BASH_REMATCH[2]}"
+                  echo "Detected runtime: iOS $ACTUAL_RUNTIME_VERSION ($ACTUAL_RUNTIME_BUILD)"
+                fi
+              fi
+            done
+          fi
+
+          {
+            echo ""
+            echo "Download completed: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "Status: $DOWNLOAD_STATUS"
+            echo "Fallback used: $FALLBACK_USED"
+            echo "Actual runtime: $ACTUAL_RUNTIME_VERSION ($ACTUAL_RUNTIME_BUILD)"
+          } >> "$DOWNLOAD_LOG"
+
+          echo "download_status=$DOWNLOAD_STATUS" >> "$GITHUB_OUTPUT"
+          echo "download_log=$DOWNLOAD_LOG" >> "$GITHUB_OUTPUT"
+          echo "actual_runtime_version=$ACTUAL_RUNTIME_VERSION" >> "$GITHUB_OUTPUT"
+          echo "actual_runtime_build=$ACTUAL_RUNTIME_BUILD" >> "$GITHUB_OUTPUT"
+          echo "fallback_used=$FALLBACK_USED" >> "$GITHUB_OUTPUT"
+
+          echo "DOWNLOAD_STATUS=$DOWNLOAD_STATUS" >> "$GITHUB_ENV"
+          echo "ACTUAL_RUNTIME_VERSION=$ACTUAL_RUNTIME_VERSION" >> "$GITHUB_ENV"
+          echo "ACTUAL_RUNTIME_BUILD=$ACTUAL_RUNTIME_BUILD" >> "$GITHUB_ENV"
+          echo "FALLBACK_USED=$FALLBACK_USED" >> "$GITHUB_ENV"
+
+          if [[ "$DOWNLOAD_STATUS" != "success" ]]; then
+            echo "::error::Failed to download iOS simulator runtime after all attempts"
+          fi
+
+      # =========================================================================
+      # Step 7: Package Outputs and Generate Manifest
+      # =========================================================================
+      - name: Package outputs and generate manifest
+        id: package
+        if: always()
+        run: |
+          set -euo pipefail
+
+          MANIFEST_FILE="$WORK_DIR/manifest.json"
+          ARTIFACTS_JSON="[]"
+          BUNDLE_FILE=""
+          FILE_COUNT=0
+
+          echo "=== Packaging Outputs ==="
+
+          if [[ -d "$EXPORT_DIR" ]] && [[ -n "$(ls -A "$EXPORT_DIR" 2>/dev/null)" ]]; then
+            FILE_COUNT=$(find "$EXPORT_DIR" -type f | wc -l | tr -d ' ')
+            echo "Found $FILE_COUNT artifact(s)"
+
+            ARTIFACTS_ARRAY=""
+            for f in "$EXPORT_DIR"/*; do
+              if [[ -f "$f" ]]; then
+                fname=$(basename "$f")
+                fsize=$(stat -f%z "$f" 2>/dev/null || stat --printf="%s" "$f" 2>/dev/null || echo "0")
+                fsha256=$(shasum -a 256 "$f" | awk '{print $1}')
+
+                echo "Artifact: $fname"
+                echo "  Size: $fsize bytes"
+                echo "  SHA256: $fsha256"
+
+                if [[ -n "$ARTIFACTS_ARRAY" ]]; then
+                  ARTIFACTS_ARRAY="${ARTIFACTS_ARRAY},"
+                fi
+                ARTIFACTS_ARRAY="${ARTIFACTS_ARRAY}{\"filename\":\"${fname}\",\"size_bytes\":${fsize},\"sha256\":\"${fsha256}\"}"
+              fi
+            done
+            ARTIFACTS_JSON="[${ARTIFACTS_ARRAY}]"
+
+            if [[ $FILE_COUNT -gt 1 ]]; then
+              BUNDLE_FILE="$WORK_DIR/ios-runtime-bundle.tar.gz"
+              echo ""
+              echo "Creating bundle: $BUNDLE_FILE"
+              tar -czvf "$BUNDLE_FILE" -C "$EXPORT_DIR" .
+              echo "bundle_file=$BUNDLE_FILE" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "No artifacts found in export directory"
+          fi
+
+          TIMESTAMP=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          cat > "$MANIFEST_FILE" << EOF
+          {
+            "workflow_run_id": "${{ github.run_id }}",
+            "workflow_run_number": "${{ github.run_number }}",
+            "timestamp": "${TIMESTAMP}",
+            "repository": "${{ github.repository }}",
+            "xcode_version": "${XCODE_VERSION:-unknown}",
+            "xcode_build": "${XCODE_BUILD:-unknown}",
+            "runtime_requested": "${REQUESTED_RUNTIME_VERSION}-${REQUESTED_RUNTIME_BUILD}",
+            "runtime_actual": "${ACTUAL_RUNTIME_VERSION:-unknown}-${ACTUAL_RUNTIME_BUILD:-unknown}",
+            "status": "${DOWNLOAD_STATUS:-unknown}",
+            "fallback_used": ${FALLBACK_USED:-false},
+            "artifact_count": ${FILE_COUNT},
+            "artifacts": ${ARTIFACTS_JSON}
+          }
+          EOF
+
+          echo ""
+          echo "=== Generated Manifest ==="
+          cat "$MANIFEST_FILE"
+
+          echo "manifest_file=$MANIFEST_FILE" >> "$GITHUB_OUTPUT"
+          echo "artifact_count=$FILE_COUNT" >> "$GITHUB_OUTPUT"
+
+      # =========================================================================
+      # Step 8: Configure AWS CLI
+      # =========================================================================
+      - name: Configure AWS credentials
+        if: always()
+        run: |
+          set -euo pipefail
+          echo "Checking AWS CLI..."
+          if ! command -v aws &> /dev/null; then
+            echo "AWS CLI not found. Installing via brew..."
+            brew install awscli
+          fi
+          aws --version
+
+      # =========================================================================
+      # Step 9: Upload Artifacts to S3
+      # =========================================================================
+      - name: Upload artifacts to S3
+        id: upload
+        if: steps.download.outputs.download_status == 'success'
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: ${{ secrets.AWS_REGION }}
+          AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          S3_PREFIX="${{ secrets.S3_PREFIX }}"
+          S3_PREFIX="${S3_PREFIX%/}"
+          S3_PREFIX="${S3_PREFIX:-apple-platforms}"
+
+          S3_BASE="s3://${{ secrets.S3_BUCKET }}/${S3_PREFIX}"
+          S3_PATH="${S3_BASE}/xcode-${XCODE_VERSION}-${XCODE_BUILD}/ios-runtime-${ACTUAL_RUNTIME_VERSION}-${ACTUAL_RUNTIME_BUILD}/run-${{ github.run_id }}"
+
+          echo "=== Uploading to S3 ==="
+          echo "Destination: $S3_PATH"
+
+          UPLOAD_SUCCESS="true"
+
+          if [[ -d "$EXPORT_DIR" ]] && [[ -n "$(ls -A "$EXPORT_DIR" 2>/dev/null)" ]]; then
+            for f in "$EXPORT_DIR"/*; do
+              if [[ -f "$f" ]]; then
+                fname=$(basename "$f")
+                echo "Uploading: $fname"
+                if ! aws s3 cp "$f" "$S3_PATH/$fname"; then
+                  echo "::warning::Failed to upload $fname"
+                  UPLOAD_SUCCESS="false"
+                fi
+              fi
+            done
+          fi
+
+          BUNDLE_FILE="${{ steps.package.outputs.bundle_file }}"
+          if [[ -n "$BUNDLE_FILE" ]] && [[ -f "$BUNDLE_FILE" ]]; then
+            echo "Uploading bundle: $(basename "$BUNDLE_FILE")"
+            aws s3 cp "$BUNDLE_FILE" "$S3_PATH/$(basename "$BUNDLE_FILE")" || UPLOAD_SUCCESS="false"
+          fi
+
+          MANIFEST_FILE="${{ steps.package.outputs.manifest_file }}"
+          if [[ -f "$MANIFEST_FILE" ]]; then
+            echo "Uploading manifest..."
+            aws s3 cp "$MANIFEST_FILE" "$S3_PATH/manifest.json" || UPLOAD_SUCCESS="false"
+          fi
+
+          echo "s3_path=$S3_PATH" >> "$GITHUB_OUTPUT"
+          echo "upload_success=$UPLOAD_SUCCESS" >> "$GITHUB_OUTPUT"
+
+      # =========================================================================
+      # Step 10: Upload Logs to S3 (always runs, even on failure)
+      # =========================================================================
+      - name: Upload logs to S3
+        if: always()
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: ${{ secrets.AWS_REGION }}
+          AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${{ secrets.AWS_ACCESS_KEY_ID }}" ]] || [[ -z "${{ secrets.S3_BUCKET }}" ]]; then
+            echo "::warning::AWS credentials or S3 bucket not configured. Skipping log upload."
+            exit 0
+          fi
+
+          S3_PREFIX="${{ secrets.S3_PREFIX }}"
+          S3_PREFIX="${S3_PREFIX%/}"
+          S3_PREFIX="${S3_PREFIX:-apple-platforms}"
+
+          S3_BASE="s3://${{ secrets.S3_BUCKET }}/${S3_PREFIX}"
+          S3_LOGS_PATH="${S3_BASE}/xcode-${XCODE_VERSION:-unknown}-${XCODE_BUILD:-unknown}/ios-runtime-${ACTUAL_RUNTIME_VERSION:-unknown}-${ACTUAL_RUNTIME_BUILD:-unknown}/run-${{ github.run_id }}/logs"
+
+          echo "=== Uploading Logs to S3 ==="
+          echo "Destination: $S3_LOGS_PATH"
+
+          if [[ -d "$LOGS_DIR" ]] && [[ -n "$(ls -A "$LOGS_DIR" 2>/dev/null)" ]]; then
+            for f in "$LOGS_DIR"/*; do
+              if [[ -f "$f" ]]; then
+                fname=$(basename "$f")
+                echo "Uploading log: $fname"
+                aws s3 cp "$f" "$S3_LOGS_PATH/$fname" || echo "::warning::Failed to upload $fname"
+              fi
+            done
+          fi
+
+          MANIFEST_FILE="${{ steps.package.outputs.manifest_file }}"
+          if [[ -f "$MANIFEST_FILE" ]]; then
+            aws s3 cp "$MANIFEST_FILE" "$S3_LOGS_PATH/manifest.json" || true
+          fi
+
+          echo "Log upload completed"
+
+      # =========================================================================
+      # Step 11: Generate Summary
+      # =========================================================================
+      - name: Generate summary
+        if: always()
+        run: |
+          echo "## iOS Simulator Runtime Export Summary" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Property | Value |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|----------|-------|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| **Status** | ${DOWNLOAD_STATUS:-unknown} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| **Xcode Version** | ${XCODE_VERSION:-unknown} (${XCODE_BUILD:-unknown}) |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| **Requested Runtime** | iOS ${REQUESTED_RUNTIME_VERSION} (${REQUESTED_RUNTIME_BUILD}) |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| **Actual Runtime** | iOS ${ACTUAL_RUNTIME_VERSION:-unknown} (${ACTUAL_RUNTIME_BUILD:-unknown}) |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| **Fallback Used** | ${FALLBACK_USED:-false} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| **Artifacts** | ${{ steps.package.outputs.artifact_count || 0 }} file(s) |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| **S3 Path** | ${{ steps.upload.outputs.s3_path || 'N/A' }} |" >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ "${DOWNLOAD_STATUS:-}" != "success" ]]; then
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "### :warning: Download Failed" >> "$GITHUB_STEP_SUMMARY"
+            echo "Check the logs uploaded to S3 for details." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # =========================================================================
+      # Final: Fail the workflow if download was unsuccessful
+      # =========================================================================
+      - name: Check final status
+        if: always()
+        run: |
+          if [[ "${DOWNLOAD_STATUS:-}" != "success" ]]; then
+            echo "::error::Workflow failed: iOS simulator runtime download was not successful"
+            exit 1
+          fi
+          echo "Workflow completed successfully"
